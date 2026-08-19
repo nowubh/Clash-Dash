@@ -6,7 +6,16 @@ private let logger = LogManager.shared
 
 class CloudKitManager: ObservableObject {
     static let shared = CloudKitManager()
-    private let container = CKContainer.default()
+    
+    // 快路径启发式：识别侧载环境。LiveContainer 将 guest app 放在 Documents/Applications
+    // 目录下，该环境不授予 iCloud 权限，访问 CloudKit/ubiquity API 会直接崩溃（SIGTRAP），
+    // 因此必须在不触碰任何崩溃 API 的前提下提前拦截
+    var isSideLoadedEnvironment: Bool {
+        Bundle.main.bundleURL.path.contains("/Documents/Applications/")
+    }
+    
+    // 懒加载容器，避免在无 iCloud entitlement（如 LiveContainer）时初始化即崩溃
+    private lazy var container: CKContainer = CKContainer.default()
     private let defaults = UserDefaults.standard
     private let recordType = "AppData"
     
@@ -79,12 +88,19 @@ class CloudKitManager: ObservableObject {
         syncGlobalSettings = defaults.bool(forKey: "syncGlobalSettings")
         syncServers = defaults.bool(forKey: "syncServers")
         syncAppearance = defaults.bool(forKey: "syncAppearance")
-        Task {
-            await checkICloudStatus()
-        }
+        // 不在初始化时访问 CloudKit，避免无 iCloud entitlement 时崩溃
     }
     
-    private func checkICloudStatus() async {
+    func checkICloudStatus() async {
+        // 快路径：侧载环境（如 LiveContainer）直接判定不可用，避免触碰崩溃 API
+        guard !isSideLoadedEnvironment else {
+            await MainActor.run {
+                iCloudStatus = "iCloud 不可用"
+                logger.warning("iCloud 不可用：未登录或缺少 iCloud 权限")
+            }
+            return
+        }
+        // 纵深防御：单次真实探测账号状态，do/catch 兜底，异常一律视为不可用
         do {
             let status = try await container.accountStatus()
             await MainActor.run {
